@@ -14,13 +14,15 @@ Browser ──► Nginx (80) ──► Tomcat / VProfile app (8080)
             MySQL (3306)   Memcached (11211)  RabbitMQ (5672)
 ```
 
-| Service       | Compose name  | Container name | Image                    | Port  |
-|---------------|---------------|----------------|--------------------------|-------|
-| Web proxy     | `vproaweb`    | `vprofileweb`  | `bhagwat77/vprofileweb`  | 80    |
-| Application   | `vproapp`     | `vprofileapp`  | `bhagwat77/vprofileapp`  | 8080  |
-| Database      | `vprodb`      | `vprofiledb`   | `bhagwat77/vprofiledb`   | 3306  |
-| Cache         | `vprocache01` | `vprocache01`  | `memcached`              | 11211 |
-| Message queue | `vprormq`     | `vprormq01`    | `rabbitmq`               | 5672  |
+| Service       | Compose name  | Container name | Image                   | Base image        | Port  |
+|---------------|---------------|----------------|-------------------------|-------------------|-------|
+| Web proxy     | `vproaweb`    | `vprofileweb`  | `bhagwat77/vprofileweb` | `nginx`           | 80    |
+| Application   | `vproapp`     | `vprofileapp`  | `bhagwat77/vprofileapp` | `tomcat:10-jdk21` | 8080  |
+| Database      | `vprodb`      | `vprofiledb`   | `bhagwat77/vprofiledb`  | `mysql:8.0.44`    | 3306  |
+| Cache         | `vprocache01` | `vprocache01`  | `memcached`             | `memcached`       | 11211 |
+| Message queue | `vprormq`     | `vprormq01`    | `rabbitmq`              | `rabbitmq`        | 5672  |
+
+> Nginx, Memcached and RabbitMQ use the `latest` tag. Pin exact versions for production.
 
 ## Key Features
 
@@ -68,10 +70,10 @@ docker pull bhagwat77/vprofileweb
 
 ## Multi-Stage Dockerfile (application)
 
-| Stage | Base image                              | Purpose                                         |
-|-------|-----------------------------------------|-------------------------------------------------|
-| 1     | `maven:3.9.9-eclipse-temurin-21-jammy`  | Clone the source, run `mvn clean install`       |
-| 2     | `tomcat:10-jdk21`                       | Run the generated `ROOT.war` on Tomcat          |
+| Stage | Base image                             | Purpose                                                      |
+|-------|----------------------------------------|--------------------------------------------------------------|
+| 1     | `maven:3.9.6-eclipse-temurin-21-jammy` | Clone the source (`docker` branch), run `mvn clean install`  |
+| 2     | `tomcat:10-jdk21`                      | Copy `vprofile-v2.war` in as `ROOT.war` and run it on Tomcat |
 
 Separating the stages keeps Maven, the JDK build tooling, and the source code out of the final image, which makes it smaller and cleaner.
 
@@ -79,8 +81,8 @@ Separating the stages keeps Maven, the JDK build tooling, and the source code ou
 
 Containers on a Compose network find each other by **service name**, **container name**, or **network alias**. The application image has hostnames baked into its configuration, so the names must match exactly:
 
-- Nginx forwards to the upstream `vproapp:8080`.
-- The application connects to RabbitMQ at `vpromq01`, so the RabbitMQ service defines this network alias:
+- Nginx forwards to the upstream `vproapp:8080`, which is the Compose service name of the application.
+- The application connects to RabbitMQ at `vpromq01`. The RabbitMQ service is named `vprormq` and its container is `vprormq01`, so it defines `vpromq01` as a network alias:
 
   ```yaml
   vprormq:
@@ -91,6 +93,8 @@ Containers on a Compose network find each other by **service name**, **container
         aliases:
           - vpromq01
   ```
+
+- `depends_on` only controls start order, not readiness, so the web service also uses `restart: on-failure` in case Nginx starts before the application is resolvable.
 
 ## Common Operations
 
@@ -105,9 +109,9 @@ docker compose down -v             # also remove volumes (resets DB and app data
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
-| `lstat /vprofile-project/target: no such file or directory` during build | Stage name mismatch or stale build cache | Use a lowercase stage name in `FROM ... AS` and `COPY --from=`, then `docker compose build --no-cache` |
+| `lstat /vprofile-project/target: no such file or directory` during build | Stale build cache, or the Maven build did not produce `target/` | Run `docker compose build --no-cache`, and check that `mvn clean install` ends with `BUILD SUCCESS` |
 | `ERR_CONNECTION_REFUSED` on port 80 | Nginx exited with `host not found in upstream "vproapp"` because it started before the app | Add `depends_on: [vproapp]` and `restart: on-failure` to the web service |
-| Login shows "RabbitMQ server is off" | Application looks for `vpromq01`, but the container was named differently | Add the `vpromq01` network alias to the RabbitMQ service |
+| Login shows "RabbitMQ server is off" | Application looks for `vpromq01`, but no container answered to that name | Add the `vpromq01` network alias to the RabbitMQ service |
 | Rebuilt app does not change | Named volume keeps the old `ROOT.war` | `docker compose down -v` and start again |
 
 ## Project Structure
@@ -129,8 +133,8 @@ The credentials in `compose.yaml` (for example `MYSQL_ROOT_PASSWORD`) are for lo
 
 ## What I Learned
 
-- Writing multi-stage Dockerfiles and how stage names are resolved.
-- How Docker's internal DNS works, and why hostnames must match container names or aliases.
+- Writing multi-stage Dockerfiles and copying build artifacts between stages with `COPY --from`.
+- How Docker's internal DNS works, and why hostnames must match service names, container names or aliases.
 - Why start order matters (`depends_on`) when a service resolves hostnames at startup.
 - Why named volumes keep stale data across image rebuilds.
 - Diagnosing failures from logs, `docker ps`, and connectivity checks.
